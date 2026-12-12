@@ -1,0 +1,40 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "SubStore Vault",
+  "identifier": "io.substore.vault",
+  "version": "0.1.2",
+  "build": {
+    "beforeBuildCommand": "node ../../scripts/build-ui.mjs",
+    "beforeDevCommand": "node ../../scripts/build-ui.mjs",
+    "frontendDist": "../../packages/shell-bridge/dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Sub-Store",
+        "width": 1040,
+        "height": 760,
+        "contentProtected": true,
+        "devtools": false
+      }
+    ],
+    "security": {
+      "dangerousDisableAssetCspModification": ["style-src"],
+      "headers": {
+        "Permissions-Policy": "clipboard-read=()"
+      },
+      "csp": "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; worker-src 'self' blob:; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost; object-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": [
+      "nsis"
+    ],
+    "icon": [
+      "icons/icon.ico",
+      "icons/icon.png"
+    ]
+  }
+}

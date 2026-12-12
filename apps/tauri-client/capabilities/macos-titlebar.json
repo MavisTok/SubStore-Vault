@@ -1,0 +1,10 @@
+{
+  "identifier": "macos-titlebar",
+  "description": "允许 Mac 主窗口从自定义标题栏拖动和双击缩放",
+  "platforms": ["macOS"],
+  "windows": ["main"],
+  "permissions": [
+    "core:window:allow-start-dragging",
+    "core:window:allow-internal-toggle-maximize"
+  ]
+}

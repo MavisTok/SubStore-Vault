@@ -1,0 +1,9 @@
+{
+  "name": "substore-secure-client",
+  "private": true,
+  "packageManager": "pnpm@11.0.9",
+  "scripts": {
+    "build:ui": "node scripts/build-ui.mjs",
+    "test:bridge": "node --test packages/shell-bridge/transport.test.mjs"
+  }
+}

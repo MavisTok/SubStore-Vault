@@ -1,0 +1,8 @@
+{
+  "identifier": "main-window",
+  "description": "本地客户端窗口",
+  "windows": [
+    "main"
+  ],
+  "permissions": []
+}

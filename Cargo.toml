@@ -1,0 +1,8 @@
+[workspace]
+members = ["crates/vault-core", "apps/tauri-client"]
+default-members = ["crates/vault-core"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.2"
+edition = "2021"

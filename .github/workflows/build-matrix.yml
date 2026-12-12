@@ -1,0 +1,220 @@
+name: Build secure clients
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    tags: ['v*']
+
+# Serialize version selection through publication for pushes to main.
+concurrency:
+  group: clients-${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main' || github.run_id }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      previous: ${{ steps.plan.outputs.previous }}
+      publish: ${{ steps.plan.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: node --test scripts/ci-version.test.mjs
+      - id: plan
+        run: node scripts/ci-version.mjs plan | tee -a "$GITHUB_OUTPUT"
+
+  client:
+    needs: version
+    name: Build ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows
+            os: windows-latest
+          - platform: android
+            os: ubuntu-24.04
+          - platform: macos
+            os: macos-26
+          - platform: ios
+            os: macos-26
+          - platform: ios-simulator
+            os: macos-26
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Set the same package version on all platforms
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: node scripts/ci-version.mjs apply "$VERSION"
+      - uses: dtolnay/rust-toolchain@stable
+      # Tauri's generated Xcode and Gradle scripts invoke pnpm directly.
+      - name: Enable pnpm for native build scripts
+        if: runner.os != 'Windows'
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          corepack enable --install-directory "$RUNNER_TEMP/bin" pnpm
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Install dependencies
+        run: |
+          corepack pnpm install --frozen-lockfile
+          corepack pnpm --dir upstream/Sub-Store-Front-End install --frozen-lockfile
+          mkdir -p dist
+      - name: Test bridge and vault
+        if: runner.os != 'macOS' || matrix.platform == 'macos'
+        run: |
+          node --test packages/shell-bridge/transport.test.mjs
+          cargo test --locked -p substore-vault-core
+
+      - name: Build Windows x64 installer
+        if: matrix.platform == 'windows'
+        run: |
+          corepack pnpm --filter tauri-client tauri build --ci --bundles nsis
+          cp target/release/bundle/nsis/*-setup.exe dist/SubStore-Vault-windows-x64-setup.exe
+
+      - uses: actions/setup-java@v5
+        if: matrix.platform == 'android'
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Build and verify Android APKs
+        if: matrix.platform == 'android'
+        run: bash scripts/ci-android.sh
+
+      - name: Build and verify Apple package
+        if: runner.os == 'macOS'
+        run: bash scripts/ci-apple.sh "${{ matrix.platform }}"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: substore-${{ matrix.platform }}
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+
+  collect:
+    name: Verify and collect all clients
+    needs: client
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: substore-*
+          merge-multiple: true
+          path: dist
+      - name: Check required packages and generate SHA-256 manifest
+        working-directory: dist
+        run: |
+          packages=(SubStore-Vault-{windows-x64-setup.exe,android-arm64.apk,android-universal.apk,macOS-arm64.dmg,iPhone-unsigned.ipa,iOS-Simulator-arm64.zip})
+          for file in "${packages[@]}"; do
+            test -s "$file" || { echo "::error::Missing $file"; exit 1; }
+          done
+          sha256sum "${packages[@]}" > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          echo "Commit: \`$GITHUB_SHA\`" >> "$GITHUB_STEP_SUMMARY"
+          sed 's/^/    /' SHA256SUMS.txt >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: SubStore-Vault-all-${{ github.sha }}
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    name: Publish v${{ needs.version.outputs.version }}
+    needs: [version, collect]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.version.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: SubStore-Vault-all-${{ github.sha }}
+          path: dist
+      - name: Verify files and publish one release for all platforms
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: v${{ needs.version.outputs.version }}
+          PREVIOUS: ${{ needs.version.outputs.previous }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha256sum --strict -c SHA256SUMS.txt
+          files=()
+          while read -r _ name; do files+=("$name"); done < SHA256SUMS.txt
+          test "${#files[@]}" = 6
+          files+=(SHA256SUMS.txt)
+          api="repos/$GH_REPO"
+          # Do not turn a retry of an older run into the latest release.
+          head=$(gh api "$api/git/ref/heads/main" --jq .object.sha)
+          if [[ $head != "$GITHUB_SHA" ]]; then
+            echo '::notice::A newer main commit superseded this release.'
+            exit 0
+          fi
+          refs=$(gh api "$api/git/matching-refs/tags/$TAG" --jq '.[].ref')
+          if grep -Fxq "refs/tags/$TAG" <<< "$refs"; then
+            echo "::error::Tag $TAG already exists"
+            exit 1
+          fi
+          notes="$RUNNER_TEMP/notes.md"
+          {
+            echo '## 本版更新'
+            if [[ -n $PREVIOUS ]]; then
+              gh api "$api/compare/$PREVIOUS...$GITHUB_SHA" \
+                --jq '.commits[] | select(.parents | length == 1) | "- " + (.commit.message | split("\n")[0]) + " (" + .sha[0:7] + ")"'
+              echo
+              echo "[完整变更]($GITHUB_SERVER_URL/$GH_REPO/compare/$PREVIOUS...$TAG)"
+            else
+              echo "首次发布 · $GITHUB_SHA"
+            fi
+            echo
+            echo '## 安装与校验'
+            echo 'Windows x64 需要 WebView2。macOS 为 Apple Silicon 临时签名包，未经公证。iPhone IPA 需自行签名，模拟器 ZIP 仅供 ARM64 模拟器使用。'
+            echo 'Android 提供 ARM64 和通用 APK，使用本次构建的调试签名。更换签名或卸载前请先导出加密备份。'
+            echo '下载 SHA256SUMS.txt 校验安装包。'
+          } > "$notes"
+
+          # Only resume our own draft. Never replace a published release or move a tag.
+          draft=$(gh api --paginate "$api/releases?per_page=100" \
+            --jq ".[] | select(.tag_name == \"$TAG\") | [.id, .draft, .target_commitish] | @tsv")
+          if [[ -n $draft ]]; then
+            read -r id pending target <<< "$draft"
+            [[ $pending == true && $target == "$GITHUB_SHA" ]] || exit 1
+            gh release upload "$TAG" "${files[@]}" --clobber
+          else
+            id=$(gh api --method POST "$api/releases" -f tag_name="$TAG" \
+              -f target_commitish="$GITHUB_SHA" -f name="SubStore Vault $TAG" \
+              -F draft=true -F "body=@$notes" --jq .id)
+            gh release upload "$TAG" "${files[@]}"
+          fi
+          # Compare GitHub's digest of each uploaded asset before exposing the release.
+          sha256sum "${files[@]}" | sort > "$RUNNER_TEMP/expected"
+          gh api "$api/releases/$id/assets" \
+            --jq '.[] | [(.digest | ltrimstr("sha256:")), .name] | join("  ")' \
+            | sort > "$RUNNER_TEMP/uploaded"
+          diff -u "$RUNNER_TEMP/expected" "$RUNNER_TEMP/uploaded"
+          url=$(gh api --method PATCH "$api/releases/$id" -F draft=false \
+            -f make_latest=true --jq .html_url)
+          echo "[$TAG]($url)" >> "$GITHUB_STEP_SUMMARY"

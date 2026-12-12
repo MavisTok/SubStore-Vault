@@ -1,0 +1,37 @@
+/target/
+/node_modules/
+**/node_modules/
+**/dist/
+**/.gradle/
+**/build/
+**/local.properties
+*.jks
+*.keystore
+/apps/tauri-client/gen/schemas/
+/apps/tauri-client/gen/android/
+/apps/tauri-client/gen/apple/
+/.e2e/
+
+# Local agent state, private project instructions and credentials
+/.pi/
+/.agents/
+/.codex/
+/.aws/
+AGENTS.local.md
+AGENTS.md
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+*.p12
+*.mobileprovision
+key.properties
+vault.bin*
+nutstore.bin
+*.ssvault
+*.log
+
+# macOS Finder metadata
+.DS_Store

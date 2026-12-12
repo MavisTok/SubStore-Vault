@@ -1,0 +1,3 @@
+packages:
+  - apps/tauri-client
+  - packages/shell-bridge
