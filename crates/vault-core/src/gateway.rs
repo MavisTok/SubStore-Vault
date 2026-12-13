@@ -1,3 +1,9 @@
+mod icons;
+mod public_http;
+pub use icons::IconCollection;
+mod subscription;
+pub use subscription::SubscriptionDraft;
+
 use crate::{BackendInput, Result};
 use percent_encoding::percent_decode_str;
 use reqwest::{redirect::Policy, Client, Method};
@@ -16,6 +22,36 @@ use zeroize::Zeroizing;
 pub const VIRTUAL: &str = "https://vault.substore.internal";
 const VIRTUAL_ESCAPED: &str = r"https:\/\/vault.substore.internal";
 const MAX_BODY: usize = 16 * 1024 * 1024;
+// JSON escaping, metadata and existing subscriptions need room beyond one source file.
+const MAX_SUB_BODY: usize = 64 * 1024 * 1024;
+const SUB_UPLOAD_ERROR: &str =
+    "后端拒收大文件（HTTP 413），请检查 Sub-Store 的 SUB_STORE_BODY_JSON_LIMIT 和反向代理上传限制";
+
+fn is_subscription_path(path: &str) -> bool {
+    matches!(path, "/api/subs" | "/api/preview/sub") || path.starts_with("/api/sub/")
+}
+
+fn response_limit(method: &str, path: &str) -> usize {
+    // Preview GETs can be larger than the original subscription after conversion.
+    if is_subscription_path(path)
+        || (method == "GET" && (path.starts_with("/download/") || path.starts_with("/share/")))
+    {
+        MAX_SUB_BODY
+    } else {
+        MAX_BODY
+    }
+}
+
+async fn read_body(mut response: reqwest::Response, limit: usize) -> Result<Zeroizing<Vec<u8>>> {
+    let mut buf = Zeroizing::new(Vec::new());
+    while let Some(chunk) = response.chunk().await.map_err(|_| "响应读取失败")? {
+        if chunk.len() > limit - buf.len() {
+            return Err("响应过大");
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -256,11 +292,14 @@ impl Gateway {
             "HEAD" => Method::HEAD,
             _ => return Err("不支持该请求方法"),
         };
-        let is_env_route = p
+        let path = p
             .relative_path_and_query
             .split('?')
             .next()
-            .is_some_and(|path| path == "/api/utils/env");
+            .unwrap_or_default();
+        let is_env_route = path == "/api/utils/env";
+        let subscription = is_subscription_path(path);
+        let limit = if subscription { MAX_SUB_BODY } else { MAX_BODY };
 
         let mut req = self
             .client
@@ -274,17 +313,33 @@ impl Gateway {
             }
         }
         if let Some(body) = p.body {
-            if body.len() > MAX_BODY {
+            if body.len() > limit {
                 return Err("请求体过大");
             }
-            let restored = self.unscrub(&body);
-            req = req.body(restored.as_bytes().to_vec());
+            req = if body.contains(VIRTUAL) || body.contains(VIRTUAL_ESCAPED) {
+                let restored = self.unscrub(&body);
+                if restored.len() > limit {
+                    return Err("请求体过大");
+                }
+                req.body(restored.as_bytes().to_vec())
+            } else {
+                req.body(body)
+            };
         }
-        let mut resp = req
+        let resp = req
             .send()
             .await
             .map_err(|_| "后端连接失败，请检查网络、地址或证书")?;
         let status = resp.status().as_u16();
+        if subscription && status == 413 {
+            // A proxy may return an HTML error with internal server details.
+            return Ok(ProxyResponse {
+                status,
+                headers: [("content-type".into(), "application/json".into())].into(),
+                body: serde_json::json!({"status":"failed","error":{"message":SUB_UPLOAD_ERROR}})
+                    .to_string(),
+            });
+        }
         let mut headers = BTreeMap::new();
         for name in [
             "content-type",
@@ -297,13 +352,7 @@ impl Gateway {
                 headers.insert(name.to_owned(), self.scrub(value));
             }
         }
-        let mut buf = Zeroizing::new(Vec::new());
-        while let Some(chunk) = resp.chunk().await.map_err(|_| "响应读取失败")? {
-            if chunk.len() > MAX_BODY - buf.len() {
-                return Err("响应过大");
-            }
-            buf.extend_from_slice(&chunk);
-        }
+        let buf = read_body(resp, response_limit(&p.method, path)).await?;
         let text = std::str::from_utf8(&buf).map_err(|_| "后端返回了非文本响应")?;
         let body = if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(text) {
             if is_env_route {
@@ -333,8 +382,8 @@ impl Gateway {
         if resp.status == 404 {
             return Err("后端返回 404，请检查密钥路径 (Secret Path) 是否正确");
         }
-        let env: serde_json::Value =
-            serde_json::from_str(&resp.body).map_err(|_| "后端未返回有效 JSON（请确认地址指向 Sub-Store 后端）")?;
+        let env: serde_json::Value = serde_json::from_str(&resp.body)
+            .map_err(|_| "后端未返回有效 JSON（请确认地址指向 Sub-Store 后端）")?;
         if !(200..300).contains(&resp.status)
             || env["status"] != "success"
             || env["data"]["backend"].as_str().is_none()
@@ -410,6 +459,21 @@ mod tests {
     }
 
     #[test]
+    fn preview_allows_large_exports_without_raising_other_limits() {
+        for path in [
+            "/download/demo",
+            "/download/collection/group",
+            "/share/sub/demo",
+        ] {
+            assert_eq!(response_limit("GET", path), MAX_SUB_BODY);
+            assert_eq!(response_limit("POST", path), MAX_BODY);
+        }
+        assert_eq!(response_limit("GET", "/api/utils/env"), MAX_BODY);
+        assert_eq!(response_limit("GET", "/downloads/demo"), MAX_BODY);
+        assert_eq!(response_limit("POST", "/api/preview/sub"), MAX_SUB_BODY);
+    }
+
+    #[test]
     fn confines_paths() {
         for path in [
             "//external.test/api/a",
@@ -452,15 +516,11 @@ mod tests {
 
     #[test]
     fn root_path_backend_validates_and_unscrubs_cleanly() {
-        let input =
-            BackendInput::from_raw_url("Local".into(), "127.0.0.1:3000/", None).unwrap();
+        let input = BackendInput::from_raw_url("Local".into(), "127.0.0.1:3000/", None).unwrap();
         assert_eq!(input.origin, "http://127.0.0.1:3000");
         assert_eq!(input.secret_path, "");
         let gw = Gateway::new(input).unwrap();
         let restored = gw.unscrub(r#"{"url":"https://vault.substore.internal/download/a"}"#);
-        assert_eq!(
-            &*restored,
-            r#"{"url":"http://127.0.0.1:3000/download/a"}"#
-        );
+        assert_eq!(&*restored, r#"{"url":"http://127.0.0.1:3000/download/a"}"#);
     }
 }

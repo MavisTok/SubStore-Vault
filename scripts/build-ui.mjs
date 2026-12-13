@@ -115,6 +115,73 @@ const plugin = {
         )
       );
     }
+    if (normId.endsWith('/src/components/PreviewPanel.vue')) {
+      const link = `<a
+            :href="getUrl(platform.path, appearanceSetting.displayPreviewInWebPage)"
+            target="_blank"
+          >`;
+      const webOption = `<div class="preview-option-item">
+        <input
+          type="checkbox"
+          id="displayPreviewInWebPage"`;
+      const setup = '<script lang="ts" setup>';
+      const start = source.indexOf(webOption);
+      const end = source.indexOf('</div>', start);
+      if (start < 0 || end < 0 || !source.includes(link) || !source.includes(setup))
+        throw new Error('上游订阅预览面板已更改');
+      // Vault has no external web preview URL. Keep the platform-specific download
+      // options, but render the response in this WebView for every target.
+      return (source.slice(0, start) + source.slice(end + '</div>'.length))
+        .replace(setup, setup + "\nimport DownloadPreview from 'vault-download-preview';")
+        .replace(link, '<DownloadPreview :url="getUrl(platform.path)" :platform="platform.name">')
+        .replace('</a>', '</DownloadPreview>');
+    }
+    if (normId.endsWith('/src/views/icon/IconPopup.vue')) {
+      const request = `const { data } = await axios.get(rewriteGithubUrl(form.iconCollectionUrl), {
+      timeout: getApiRequestTimeout(),
+    });`;
+      if (!source.includes(request) || !source.includes('import axios from "axios";'))
+        throw new Error('上游图标仓库请求已更改');
+      return source
+        .replace('import axios from "axios";', "import { fetchIconCollection } from 'vault-transport';")
+        .replace('import { getApiRequestTimeout } from "@/utils/requestTimeout";', '')
+        .replace(request, 'const data = await fetchIconCollection(rewriteGithubUrl(form.iconCollectionUrl));');
+    }
+    if (normId.endsWith('/src/views/SubEditor.vue')) {
+      const patches = [
+        ['<script lang="ts" setup>', `<script lang="ts" setup>
+import LocalSubscription from 'vault-local-subscription';
+const localPending = ref(false);
+const deferContentEditor = ref(false);
+function prepareContentEditor(content) {
+  // Decide only on import or load, never unmount an editor as the user types.
+  deferContentEditor.value = (content?.length || 0) > 1024 * 1024;
+}
+function applyLocal({ content, url }) {
+  prepareContentEditor(content);
+  Object.assign(form, { source: 'local', mergeSources: '', content, url });
+  cmStore.setEditCode('SubEditer', content);
+}`],
+        [`<nut-form-item
+            v-else-if="form.source === 'local'"`, `<LocalSubscription :disabled="isget" :editing="isEditMode"
+            @pending="localPending = $event" @apply="applyLocal" />
+          <nut-form-item
+            v-if="form.source === 'local'"`],
+        ['form.content = sourceData.content;', `prepareContentEditor(sourceData.content);
+      form.content = sourceData.content;`],
+        ['<cmView', `<nut-button v-if="deferContentEditor" plain type="primary" block
+                @click="deferContentEditor = false">大文件已载入，可直接保存 · 展开编辑</nut-button>
+              <cmView v-else`],
+        ['@click="submit"', ':disabled="localPending || isget" @click="submit"'],
+        ['@click="compare"', ':disabled="localPending" @click="compare"'],
+        [String.raw`console.log('submit.....\n', data);`, ''],
+      ];
+      for (const [marker, replacement] of patches) {
+        if (!source.includes(marker)) throw new Error('上游单条订阅编辑器已更改');
+        source = source.replace(marker, replacement);
+      }
+      return source;
+    }
     if (normId.endsWith('/src/views/Sub.vue')) {
       const refreshBtn = `<nut-button icon="refresh" type="primary" @click="refresh">
         {{ $t(\`subPage.loadFailed.btn\`) }}
@@ -162,6 +229,8 @@ config.plugins = [
 ];
 config.resolve.alias['vault-transport'] = path.join(bridge, 'transport.mjs');
 config.resolve.alias['vault-apple.css'] = path.join(bridge, 'apple.css');
+config.resolve.alias['vault-download-preview'] = path.join(bridge, 'DownloadPreview.vue');
+config.resolve.alias['vault-local-subscription'] = path.join(bridge, 'LocalSubscription.vue');
 config.resolve.alias['vault-panel'] = path.join(bridge, 'VaultPanel.vue');
 config.resolve.alias['vault-nutstore'] = path.join(bridge, 'nutstore.ts');
 config.resolve.alias['vault-nutstore-badge'] = path.join(bridge, 'NutstoreBadge.vue');

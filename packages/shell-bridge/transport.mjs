@@ -151,3 +151,31 @@ export async function saveDownloadedBlob(response, fallbackFilename) {
   const bytes = Array.from(new Uint8Array(await blob.arrayBuffer()));
   return invoke('save_blob', { name, data: bytes });
 }
+
+export async function fetchSubscription(url, ua = '') {
+  const id = await activeProfile();
+  if (!id) throw '请先选择后端';
+  return invoke('fetch_subscription', { id, url: url.trim(), ua: ua || '' });
+}
+
+export async function fetchIconCollection(url) {
+  const id = await activeProfile();
+  if (!id) throw new Error('请先选择后端');
+  return invoke('fetch_icon_collection', { id, url });
+}
+
+export async function previewDownload(url) {
+  const target = relativeTarget(url);
+  if (!url.startsWith(VIRTUAL + '/') || !/^\/(download|share)\//.test(target || ''))
+    throw new Error('预览地址无效');
+  const response = await forward({
+    method: 'GET',
+    relativePathAndQuery: target,
+    headers: {},
+    body: null,
+  });
+  if (!response.ok) throw new Error(`预览失败（HTTP ${response.status}），请检查订阅和输出格式。`);
+  const text = await response.text();
+  if (!text.trim()) throw new Error('当前格式没有可预览的节点。');
+  return text;
+}

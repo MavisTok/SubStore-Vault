@@ -9,7 +9,8 @@ use std::{
 };
 use substore_vault_core::{
     nutstore::{Credentials, Outcome, Plan, Resolution},
-    BackendInput, Gateway, ProxyRequest, ProxyResponse, Result, SafeBackendSummary, Vault,
+    BackendInput, Gateway, IconCollection, ProxyRequest, ProxyResponse, Result, SafeBackendSummary,
+    SubscriptionDraft, Vault,
 };
 use tauri::{AppHandle, Manager};
 use tauri_plugin_clipboard_manager::ClipboardExt;
@@ -168,6 +169,29 @@ async fn proxy_request(
 ) -> Result<ProxyResponse> {
     let gateway = vault(&app, |v| v.gateway(&id, true))?;
     gateway.request(payload).await
+}
+
+#[tauri::command]
+async fn fetch_icon_collection(app: AppHandle, id: String, url: String) -> Result<IconCollection> {
+    let gateway = vault(&app, |v| v.gateway(&id, true))?;
+    let icons = gateway.fetch_icon_collection(&url).await?;
+    vault(&app, |v| v.gateway(&id, true))?;
+    Ok(icons)
+}
+
+#[tauri::command]
+async fn fetch_subscription(
+    app: AppHandle,
+    id: String,
+    url: String,
+    ua: String,
+) -> Result<SubscriptionDraft> {
+    let url = Zeroizing::new(url);
+    let gateway = vault(&app, |v| v.gateway(&id, true))?;
+    let draft = gateway.fetch_subscription(&url, &ua).await?;
+    // A lock or profile switch during the download invalidates this editor.
+    vault(&app, |v| v.gateway(&id, true))?;
+    Ok(draft)
 }
 
 #[derive(Serialize)]
@@ -464,6 +488,8 @@ pub fn run() {
             switch_backend,
             delete_backend,
             proxy_request,
+            fetch_subscription,
+            fetch_icon_collection,
             probe_backends,
             copy_link,
             save_blob,
