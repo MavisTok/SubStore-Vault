@@ -24,6 +24,8 @@ const plugin = {
   async transform(source, id) {
     if (id.includes('?')) return;
     const normId = id.replace(/\\/g, '/');
+    // Windows checkouts may use CRLF, while multiline JS template literals use LF.
+    if (normId.endsWith('.vue')) source = source.replace(/\r\n/g, '\n');
     if (normId.endsWith('/src/components/NavBar.vue')) {
       const setup = '<script lang="ts" setup>';
       const right = '<template #right>';
