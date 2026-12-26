@@ -1,6 +1,6 @@
 <template>
   <div class="vault-settings-page">
-    <VaultPanel mode="page" :open-sync="$route.query.tab === 'nutstore'" />
+    <VaultPanel mode="page" :open-sync="['cloud', 'nutstore'].includes($route.query.tab)" />
   </div>
 </template>
 

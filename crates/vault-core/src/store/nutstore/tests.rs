@@ -31,9 +31,62 @@ fn add(v: &mut Vault, name: &str) {
 
 fn remote(bytes: &[u8]) -> Option<Remote> {
     Some(Remote {
-        bytes: bytes.to_vec(),
-        etag: Some(header::HeaderValue::from_static("\"v1\"")),
+        bytes: Some(bytes.to_vec()),
+        etag: Some("\"v1\"".into()),
     })
+}
+
+#[test]
+fn legacy_binding_and_dropbox_versions_stay_device_local() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(dir.path(), &Keys).unwrap();
+    let old = serde_json::json!({"credentials": credentials(), "baseline": null});
+    let path = dir.path().join(SETTINGS);
+    fs::write(
+        &path,
+        crypto::seal_nutstore(&vault.key, old.to_string().as_bytes()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(vault.cloud_provider().unwrap(), Some("nutstore"));
+    let bind = |vault: &Vault| {
+        vault.dropbox_session(
+            "myapp".into(),
+            "private-refresh-token".into(),
+            "sync passphrase".into(),
+        )
+    };
+    assert!(bind(&vault).is_err());
+    vault.forget_nutstore().unwrap();
+    add(&mut vault, "A");
+    let mut session = bind(&vault).unwrap();
+    let version = Some("123456789ab".to_owned());
+    let local = vault.profile_hash().unwrap();
+    session.finish(&vault, (local, version.clone())).unwrap();
+    assert_eq!(vault.cloud_provider().unwrap(), Some("dropbox"));
+    assert!(!String::from_utf8_lossy(&fs::read(path).unwrap()).contains("private-refresh-token"));
+    let mut session = vault.nutstore_session(None).unwrap();
+    let cached = || {
+        Some(Remote {
+            bytes: None,
+            etag: version.clone(),
+        })
+    };
+    assert!(matches!(
+        session.plan(&mut vault, cached(), None),
+        Ok(Plan::Done(Outcome::Unchanged))
+    ));
+    let original = vault.export("sync passphrase").unwrap();
+    vault.delete(&vault.list()[0].id).unwrap();
+    assert!(matches!(
+        session.plan(&mut vault, cached(), None),
+        Err(CHANGED)
+    ));
+    let mut fresh = vault.nutstore_session(None).unwrap();
+    assert!(!fresh.use_cache);
+    assert!(matches!(
+        fresh.plan(&mut vault, remote(&original), None),
+        Ok(Plan::Done(Outcome::Conflict { .. }))
+    ));
 }
 
 #[test]
@@ -46,7 +99,7 @@ fn encrypted_binding_is_local_and_conflicts_require_current_confirmation() {
         panic!()
     };
     assert!(!vault.nutstore_connected().unwrap());
-    session.finish(&vault, first.local).unwrap();
+    session.finish(&vault, (first.local, None)).unwrap();
     let settings = fs::read(dir.path().join(SETTINGS)).unwrap();
     let plain = crypto::import("sync passphrase", &first.bytes).unwrap();
     for marker in [
@@ -170,6 +223,21 @@ async fn webdav_auth_create_and_conditional_write_failure() {
             ("MKCOL /dav/SubStore-Vault/ ", 405, ""),
             ("PROPFIND /dav/SubStore-Vault/ ", 207, "depth: 0"),
             ("GET /dav/SubStore-Vault/substore.ssvault ", 200, ""),
+            (
+                "GET /dav/SubStore-Vault/substore.ssvault ",
+                304,
+                "if-none-match: \"v2\"",
+            ),
+            (
+                "GET /dav/SubStore-Vault/substore.ssvault ",
+                304,
+                "if-none-match: \"v2\"",
+            ),
+            (
+                "PUT /dav/SubStore-Vault/substore.ssvault ",
+                412,
+                "if-match: \"v2\"",
+            ),
             ("GET /dav/SubStore-Vault/substore.ssvault ", 409, ""),
             ("MKCOL /dav/SubStore-Vault/ ", 412, ""),
             ("PROPFIND /dav/SubStore-Vault/ ", 207, "depth: 0"),
@@ -220,7 +288,7 @@ async fn webdav_auth_create_and_conditional_write_failure() {
         panic!()
     };
     let update = Upload {
-        previous: Some(header::HeaderValue::from_static("\"v1\"")),
+        previous: Some("\"v1\"".into()),
         bytes: create.bytes.clone(),
         local: create.local,
     };
@@ -248,6 +316,18 @@ async fn webdav_auth_create_and_conditional_write_failure() {
         next.plan(&mut vault, Some(file), None),
         Ok(Plan::Done(Outcome::Unchanged))
     ));
+    let cached = next.fetch().await.unwrap();
+    assert!(cached.as_ref().unwrap().bytes.is_none());
+    assert!(matches!(
+        next.plan(&mut vault, cached, None),
+        Ok(Plan::Done(Outcome::Unchanged))
+    ));
+    add(&mut vault, "changed");
+    let cached = next.fetch().await.unwrap();
+    let Plan::Upload(update) = next.plan(&mut vault, cached, None).unwrap() else {
+        panic!()
+    };
+    assert_eq!(next.upload(update).await.unwrap_err(), CHANGED);
     assert!(matches!(next.fetch().await, Err(DIRECTORY)));
     server.join().unwrap();
 }

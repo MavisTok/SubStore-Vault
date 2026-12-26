@@ -398,7 +398,7 @@
             :aria-selected="activeToolTab === 'nutstore'"
             @click="activeToolTab = 'nutstore'"
           >
-            坚果云同步
+            云同步
             <span v-if="bound && cloudState === 'online'" class="vp-dot-on"></span>
           </button>
           <button
@@ -478,24 +478,50 @@
         <div v-else-if="activeToolTab === 'nutstore'" class="vp-tab-body">
           <p class="vp-tool-desc">
             仅同步加密的后端连接和当前选择，不包含服务器上的订阅和文件。
-            {{ bound ? '坚果云' + cloudLabel + '。' : '首次同步时，若一端为空，将使用另一端的配置。' }}
+            {{ bound ? providerName + ' ' + cloudLabel + '。' : '首次同步时，若一端为空，将使用另一端的配置。' }}
           </p>
-          <template v-if="!bound">
-            <button type="button" class="vp-btn vp-btn-soft-primary" :disabled="busy" @click="authorizeNutstore">
-              打开坚果云登录与授权设置 ↗
-            </button>
-            <p class="vp-tool-desc">
-              登录后在「安全选项 → 第三方应用管理」添加应用密码。该密码可访问云盘文件，请为本应用单独生成，不要输入网页登录密码。
-            </p>
-            <form class="vp-form" @submit.prevent="syncNutstore()">
-              <label class="vp-input-wrap">
-                <input v-model.trim="account" required maxlength="320" autocomplete="off" autocapitalize="none"
-                  :disabled="busy" spellcheck="false" placeholder="坚果云账号（邮箱）" aria-label="坚果云账号" />
-              </label>
-              <label class="vp-input-wrap">
-                <input v-model.trim="appPassword" type="password" required maxlength="512" autocomplete="off"
-                  :disabled="busy" placeholder="第三方应用密码" aria-label="第三方应用密码" />
-              </label>
+          <p v-if="!bindingLoaded" class="vp-tool-desc">{{ syncError ? '请重新打开应用以确认绑定状态。' : '正在读取绑定状态…' }}</p>
+          <template v-else-if="!bound">
+            <div class="vp-tabs" role="group" aria-label="选择云服务">
+              <button v-for="(label, key) in providers" :key="key" type="button" class="vp-tab"
+                :class="{ 'is-active': selectedProvider === key }" :aria-pressed="selectedProvider === key"
+                :disabled="busy" @click="selectedProvider = key">{{ label }}</button>
+            </div>
+            <p class="vp-tool-desc">本机只能绑定一个云服务。仅在你点击同步时上传或下载配置。</p>
+            <form class="vp-form" @submit.prevent="syncCloud()">
+              <template v-if="selectedProvider === 'dropbox'">
+                <p class="vp-tool-desc vp-dropbox-help">
+                  在 dropbox.com/developers/apps 创建自己的 App folder 应用，在 Permissions 勾选并提交
+                  files.metadata.read、files.content.read、files.content.write。各设备使用同一 App key，不要输入 App secret。
+                </p>
+                <label class="vp-input-wrap">
+                  <input v-model.trim="appKey" required autocomplete="off" autocapitalize="none" spellcheck="false"
+                    :disabled="busy" placeholder="Dropbox App key" aria-label="Dropbox App key" />
+                </label>
+                <button type="button" class="vp-btn vp-btn-soft-primary" :disabled="busy || !appKey" @click="authorizeDropbox">
+                  在浏览器授权 Dropbox ↗
+                </button>
+                <label class="vp-input-wrap">
+                  <input v-model.trim="code" type="password" required autocomplete="off" :disabled="busy || !authorized"
+                    placeholder="粘贴浏览器显示的一次性授权码" aria-label="Dropbox 授权码" />
+                </label>
+              </template>
+              <template v-else>
+                <button type="button" class="vp-btn vp-btn-soft-primary" :disabled="busy" @click="authorizeNutstore">
+                  打开坚果云登录与授权设置 ↗
+                </button>
+                <p class="vp-tool-desc">
+                  登录后在「安全选项 → 第三方应用管理」添加应用密码。该密码可访问云盘文件，请为本应用单独生成，不要输入网页登录密码。
+                </p>
+                <label class="vp-input-wrap">
+                  <input v-model.trim="account" required maxlength="320" autocomplete="off" autocapitalize="none"
+                    :disabled="busy" spellcheck="false" placeholder="坚果云账号（邮箱）" aria-label="坚果云账号" />
+                </label>
+                <label class="vp-input-wrap">
+                  <input v-model.trim="appPassword" type="password" required maxlength="512" autocomplete="off"
+                    :disabled="busy" placeholder="第三方应用密码" aria-label="第三方应用密码" />
+                </label>
+              </template>
               <label class="vp-input-wrap">
                 <input v-model="syncPass" type="password" required minlength="8" autocomplete="new-password"
                   :disabled="busy" placeholder="独立同步口令（至少 8 位）" aria-label="同步口令" />
@@ -503,7 +529,7 @@
               <p class="vp-tool-desc">
                 新建备份请自设强口令，换设备需使用同一口令。授权信息和同步口令仅在本机加密保存，遗忘后无法找回。
               </p>
-              <button type="submit" class="vp-btn vp-btn-primary" :disabled="busy || !account || !appPassword || !syncPass">
+              <button type="submit" class="vp-btn vp-btn-primary" :disabled="busy || !canBind">
                 {{ syncing ? '正在连接…' : '绑定并同步' }}
               </button>
             </form>
@@ -513,19 +539,20 @@
               两端配置不同：本机 {{ rows.length }} 条，云端 {{ conflict.count }} 条。请选择要保留的一份，另一份会被覆盖。建议先导出本机备份。
             </p>
             <div class="vp-btn-grid">
-              <button type="button" class="vp-btn vp-btn-ghost" :disabled="busy" @click="syncNutstore('local')">保留本机，覆盖云端</button>
-              <button type="button" class="vp-btn vp-btn-ghost" :disabled="busy" @click="syncNutstore('cloud')">保留云端，覆盖本机</button>
+              <button type="button" class="vp-btn vp-btn-ghost" :disabled="busy" @click="syncCloud('local')">保留本机，覆盖云端</button>
+              <button type="button" class="vp-btn vp-btn-ghost" :disabled="busy" @click="syncCloud('cloud')">保留云端，覆盖本机</button>
             </div>
             <button type="button" class="vp-text-btn" :disabled="busy" @click="conflict = null">暂不同步</button>
           </template>
           <template v-else>
-            <button type="button" class="vp-btn vp-btn-primary" :disabled="busy" @click="syncNutstore()">
+            <button type="button" class="vp-btn vp-btn-primary" :disabled="busy" @click="syncCloud()">
               {{ syncing ? '正在同步…' : '一键同步' }}
             </button>
-            <p class="vp-tool-desc">解除绑定只清除本机授权和同步口令，不删除云端备份。彻底撤销访问请在坚果云删除应用密码。</p>
+            <p class="vp-tool-desc">更换云服务请先解除绑定。解除绑定只清除本机授权和同步口令，不删除云端备份。
+              {{ isDropbox ? '彻底撤销访问请在 Dropbox 设置 → 已关联的应用中断开连接。' : '彻底撤销访问请在坚果云删除应用密码。' }}</p>
             <div class="vp-btn-grid">
-              <button type="button" class="vp-btn vp-btn-ghost" :disabled="busy" @click="authorizeNutstore">管理授权 ↗</button>
-              <button type="button" class="vp-btn vp-btn-ghost-danger" :disabled="busy" @click="disconnectNutstore">
+              <button v-if="!isDropbox" type="button" class="vp-btn vp-btn-ghost" :disabled="busy" @click="authorizeNutstore">管理授权 ↗</button>
+              <button type="button" class="vp-btn vp-btn-ghost-danger" :disabled="busy" @click="disconnectCloud">
                 {{ confirmDisconnect ? '确认清除本机授权' : '解除绑定' }}
               </button>
             </div>
@@ -599,7 +626,8 @@
 import { computed, nextTick, onMounted, ref, watch } from 'vue';
 import { invoke } from 'vault-transport';
 import {
-  bindingReady, bound, clearBinding, cloudLabel, cloudState, conflict,
+  bindingLoaded, bindingReady, bound, clearBinding, cloudLabel, cloudState, conflict,
+  isDropbox, providerName, providers,
   synchronize, syncing, syncMessage, syncError,
 } from 'vault-nutstore';
 
@@ -648,12 +676,33 @@ const toolsCard = ref(null);
 const activeToolTab = ref(props.openSync ? 'nutstore' : 'backup');
 const account = ref('');
 const appPassword = ref('');
+const selectedProvider = ref('nutstore');
+const appKey = ref('');
+const code = ref('');
+const authorized = ref(false);
 const syncPass = ref('');
+const canBind = computed(() => syncPass.value.length >= 8 && (selectedProvider.value === 'dropbox'
+  ? authorized.value && appKey.value && code.value : account.value && appPassword.value));
 const confirmDisconnect = ref(false);
 
-watch(activeToolTab, () => {
-  account.value = appPassword.value = syncPass.value = '';
+function resetAuthorization() {
+  authorized.value = false;
+  code.value = '';
+}
+
+function clearCredentials() {
+  account.value = appPassword.value = syncPass.value = appKey.value = '';
+  resetAuthorization();
+}
+
+watch(appKey, resetAuthorization);
+watch([activeToolTab, selectedProvider], () => {
+  clearCredentials();
   confirmDisconnect.value = false;
+  if (!bound.value && bindingLoaded.value) {
+    syncMessage.value = '';
+    syncError.value = false;
+  }
 });
 
 const backupPass = ref('');
@@ -882,7 +931,7 @@ function runBackup(restore) {
   });
 }
 
-function runNutstore(action) {
+function runCloud(action) {
   return run(async () => {
     confirmDisconnect.value = false;
     syncError.value = false;
@@ -897,30 +946,40 @@ function runNutstore(action) {
 }
 
 function authorizeNutstore() {
-  return runNutstore(() => invoke('nutstore_authorize'));
+  return runCloud(() => invoke('nutstore_authorize'));
 }
 
-function disconnectNutstore() {
+function authorizeDropbox() {
+  return runCloud(async () => {
+    resetAuthorization();
+    const key = appKey.value;
+    await invoke('dropbox_authorize', { appKey: key });
+    authorized.value = key === appKey.value;
+  });
+}
+
+function disconnectCloud() {
   if (!confirmDisconnect.value) {
     confirmDisconnect.value = true;
     return;
   }
-  return runNutstore(async () => {
+  return runCloud(async () => {
     await invoke('nutstore_disconnect');
     clearBinding();
     syncMessage.value = '已清除本机授权，云端备份未删除。';
   });
 }
 
-function syncNutstore(side) {
-  return runNutstore(async () => {
-    const credentials = bound.value ? null : {
-      account: account.value, appPassword: appPassword.value, passphrase: syncPass.value,
-    };
+function syncCloud(side) {
+  if (!bound.value && !canBind.value) return;
+  return runCloud(async () => {
+    const credentials = bound.value ? null : selectedProvider.value === 'dropbox'
+      ? { appKey: appKey.value, code: code.value, passphrase: syncPass.value }
+      : { account: account.value, appPassword: appPassword.value, passphrase: syncPass.value };
     const choice = side ? { [side]: conflict.value.token } : null;
-    // Keep the masked fields available for a retry only while this form is open.
     const result = await synchronize(credentials, choice).finally(() => {
-      if (bound.value) account.value = appPassword.value = syncPass.value = '';
+      if (bound.value || !bindingLoaded.value) clearCredentials();
+      else resetAuthorization();
     });
     if (result.action === 'conflict') return;
     if (result.action === 'downloaded') {
@@ -934,7 +993,7 @@ function syncNutstore(side) {
       }
       location.reload();
     } else {
-      syncMessage.value = result.action === 'uploaded' ? '已上传加密配置到坚果云。' : '两端配置一致，无需更新。';
+      syncMessage.value = result.action === 'uploaded' ? `已上传加密配置到${providerName.value}。` : '两端配置一致，无需更新。';
     }
   });
 }
@@ -1734,6 +1793,8 @@ function setPassword() {
   font-size: 12px;
   color: var(--vp-text-3);
 }
+
+.vp-dropbox-help { overflow-wrap: anywhere; }
 
 .vp-btn-grid {
   display: grid;

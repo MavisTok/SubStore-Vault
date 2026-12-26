@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 use substore_vault_core::{
-    nutstore::{Credentials, Outcome, Plan, Resolution},
+    nutstore::{dropbox::Authorization, Credentials, Outcome, Plan, Resolution},
     BackendInput, Gateway, IconCollection, ProxyRequest, ProxyResponse, Result, SafeBackendSummary,
     SubscriptionDraft, Vault,
 };
@@ -372,13 +372,55 @@ async fn nutstore_authorize(app: AppHandle) -> Result<()> {
 }
 
 #[tauri::command]
+async fn cloud_provider(app: AppHandle) -> Result<Option<&'static str>> {
+    vault(&app, |vault| vault.cloud_provider())
+}
+
+struct PendingDropbox {
+    key: String,
+    authorization: Authorization,
+    started: Instant,
+}
+
+#[tauri::command]
+async fn dropbox_authorize(app: AppHandle, app_key: String) -> Result<()> {
+    if cloud_provider(app.clone()).await?.is_some() {
+        return Err("请先解除现有云同步绑定");
+    }
+    let key = app_key.trim().to_owned();
+    let authorization = Authorization::new(key.clone())?;
+    let pending = app.state::<Mutex<Option<PendingDropbox>>>();
+    let mut guard = pending.lock().map_err(|_| "Dropbox 授权不可用")?;
+    app.opener()
+        .open_url(authorization.url(), None::<&str>)
+        .map_err(|_| "无法打开 Dropbox 授权页面")?;
+    *guard = Some(PendingDropbox {
+        key,
+        authorization,
+        started: Instant::now(),
+    });
+    Ok(())
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged, rename_all_fields = "camelCase", deny_unknown_fields)]
+enum CloudCredentials {
+    Nutstore(Credentials),
+    Dropbox {
+        app_key: String,
+        code: String,
+        passphrase: String,
+    },
+}
+
+#[tauri::command]
 async fn nutstore_connected(app: AppHandle) -> Result<bool> {
     vault(&app, |v| v.nutstore_connected())
 }
 
 #[tauri::command]
 async fn nutstore_check(app: AppHandle) -> Result<()> {
-    let session = vault(&app, |v| v.nutstore_session(None))?;
+    let mut session = vault(&app, |v| v.nutstore_session(None))?;
     session.check_connection().await
 }
 
@@ -387,19 +429,47 @@ struct SyncLock(tokio::sync::Mutex<()>);
 #[tauri::command]
 async fn nutstore_disconnect(app: AppHandle) -> Result<()> {
     let lock = app.state::<SyncLock>();
-    let _guard = lock.0.try_lock().map_err(|_| "坚果云同步中，请稍后再试")?;
+    let _guard = lock.0.try_lock().map_err(|_| "云同步中，请稍后再试")?;
     vault(&app, Vault::forget_nutstore)
 }
 
 #[tauri::command]
 async fn nutstore_sync(
     app: AppHandle,
-    credentials: Option<Credentials>,
+    credentials: Option<CloudCredentials>,
     choice: Option<Resolution>,
 ) -> Result<Outcome> {
     let lock = app.state::<SyncLock>();
-    let _guard = lock.0.try_lock().map_err(|_| "坚果云同步中，请稍后再试")?;
-    let mut session = vault(&app, |v| v.nutstore_session(credentials))?;
+    let _guard = lock.0.try_lock().map_err(|_| "云同步中，请稍后再试")?;
+    let mut session = match credentials {
+        Some(CloudCredentials::Dropbox {
+            app_key,
+            code,
+            passphrase,
+        }) => {
+            let pending = app
+                .state::<Mutex<Option<PendingDropbox>>>()
+                .lock()
+                .map_err(|_| "Dropbox 授权不可用")?
+                .take()
+                .filter(|item| {
+                    item.key == app_key.trim() && item.started.elapsed() < Duration::from_secs(600)
+                })
+                .ok_or("请重新打开 Dropbox 授权页面并获取授权码")?;
+            if !app.dialog().message(format!("将保险箱同步到刚才授权的 Dropbox 应用（App key：{}）。请确认使用的是你自己的应用和账号。授权凭据与同步口令将在本机加密保存。", pending.key))
+                .title("绑定 Dropbox").buttons(tauri_plugin_dialog::MessageDialogButtons::OkCancel).blocking_show() {
+                return Err("已取消绑定");
+            }
+            let refresh = pending.authorization.exchange(code).await?;
+            vault(&app, |vault| {
+                vault.dropbox_session(pending.key, refresh, passphrase)
+            })?
+        }
+        Some(CloudCredentials::Nutstore(credentials)) => {
+            vault(&app, |vault| vault.nutstore_session(Some(credentials)))?
+        }
+        None => vault(&app, |vault| vault.nutstore_session(None))?,
+    };
     // A new destination must be approved outside the WebView before any upload.
     if let Some(account) = session.new_account() {
         let approved = app
@@ -456,6 +526,7 @@ pub fn run() {
                 .build(),
         )
         .manage(SyncLock(tokio::sync::Mutex::new(())))
+        .manage(Mutex::new(None::<PendingDropbox>))
         .manage(Mutex::new(None::<Vault>))
         .manage(std::sync::atomic::AtomicU64::new(0))
         .setup(|_app| {
@@ -496,6 +567,8 @@ pub fn run() {
             import_backup,
             export_backup,
             nutstore_authorize,
+            dropbox_authorize,
+            cloud_provider,
             nutstore_connected,
             nutstore_check,
             nutstore_disconnect,

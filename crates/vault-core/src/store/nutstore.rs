@@ -1,4 +1,5 @@
 //! Device-local WebDAV authorization, separate from portable vault backups.
+pub mod dropbox;
 use super::{crypto, decode, read, replace, Result, Vault};
 use reqwest::{header, redirect::Policy, Client, Method, RequestBuilder, Response};
 use serde::{Deserialize, Serialize};
@@ -23,9 +24,22 @@ pub struct Credentials {
     passphrase: String,
 }
 
+#[derive(Deserialize, Serialize, Zeroize, ZeroizeOnDrop)]
+#[serde(untagged)]
+enum Binding {
+    Nutstore(Credentials),
+    Dropbox {
+        app_key: String,
+        refresh: String,
+        passphrase: String,
+    },
+}
+
 #[derive(Deserialize, Serialize)]
 struct Settings {
-    credentials: Credentials,
+    credentials: Binding,
+    #[serde(default)]
+    version: Option<String>,
     // Hash of normalized profiles, not randomized backup ciphertext.
     baseline: Option<[u8; 32]>,
 }
@@ -47,6 +61,8 @@ pub enum Outcome {
 }
 
 pub struct Session {
+    dropbox: Option<dropbox::Dropbox>,
+    use_cache: bool,
     settings: Settings,
     client: Client,
     root: String,
@@ -54,8 +70,8 @@ pub struct Session {
 }
 
 pub struct Remote {
-    bytes: Vec<u8>,
-    etag: Option<header::HeaderValue>,
+    bytes: Option<Vec<u8>>,
+    etag: Option<String>,
 }
 
 pub enum Plan {
@@ -65,7 +81,7 @@ pub enum Plan {
 
 pub struct Upload {
     bytes: Vec<u8>,
-    previous: Option<header::HeaderValue>,
+    previous: Option<String>,
     local: [u8; 32],
 }
 
@@ -77,7 +93,16 @@ impl Vault {
         let raw = crypto::open_nutstore(&self.key, &bytes)?;
         serde_json::from_slice(&raw)
             .map(Some)
-            .map_err(|_| "坚果云设置无效，请解除绑定后重试")
+            .map_err(|_| "云同步设置无效，请解除绑定后重试")
+    }
+
+    pub fn cloud_provider(&self) -> Result<Option<&'static str>> {
+        Ok(self
+            .nutstore_settings()?
+            .map(|settings| match settings.credentials {
+                Binding::Nutstore(_) => "nutstore",
+                Binding::Dropbox { .. } => "dropbox",
+            }))
     }
 
     pub fn nutstore_connected(&self) -> Result<bool> {
@@ -86,39 +111,63 @@ impl Vault {
 
     pub fn forget_nutstore(&mut self) -> Result<()> {
         match fs::remove_file(self.dir.join(SETTINGS)) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err("无法清除坚果云授权"),
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err("无法清除云同步授权"),
             _ => Ok(()),
         }
     }
 
     pub fn nutstore_session(&self, credentials: Option<Credentials>) -> Result<Session> {
+        self.cloud_session(credentials.map(Binding::Nutstore))
+    }
+
+    pub fn dropbox_session(
+        &self,
+        app_key: String,
+        refresh: String,
+        passphrase: String,
+    ) -> Result<Session> {
+        self.cloud_session(Some(Binding::Dropbox {
+            app_key,
+            refresh,
+            passphrase,
+        }))
+    }
+
+    fn cloud_session(&self, credentials: Option<Binding>) -> Result<Session> {
         let first = credentials.is_some();
+        if first && self.nutstore_connected()? {
+            return Err("请先解除现有云同步绑定");
+        }
         let settings = match credentials {
-            Some(c) => {
-                if self.nutstore_connected().unwrap_or(false) {
-                    return Err("请先解除现有坚果云绑定");
-                }
-                if c.account.trim().is_empty()
-                    || c.account.contains(':')
-                    || c.account.chars().any(char::is_control)
-                    || c.app_password.trim().is_empty()
-                    || c.account.len() > 320
-                    || c.app_password.len() > 512
-                {
-                    return Err("请输入坚果云账号和第三方应用密码");
-                }
-                if c.passphrase.trim().chars().count() < 8
-                    || c.passphrase.len() > 1024
-                    || c.passphrase == c.app_password
-                {
-                    return Err("请设置至少 8 位且不同于应用密码的独立同步口令");
+            Some(binding) => {
+                if let Binding::Nutstore(c) = &binding {
+                    if c.account.trim().is_empty()
+                        || c.account.contains(':')
+                        || c.account.chars().any(char::is_control)
+                        || c.app_password.trim().is_empty()
+                        || c.account.len() > 320
+                        || c.app_password.len() > 512
+                    {
+                        return Err("请输入坚果云账号和第三方应用密码");
+                    }
+                    if c.passphrase.trim().chars().count() < 8
+                        || c.passphrase.len() > 1024
+                        || c.passphrase == c.app_password
+                    {
+                        return Err("请设置至少 8 位且不同于应用密码的独立同步口令");
+                    }
+                } else if let Binding::Dropbox { passphrase, .. } = &binding {
+                    if passphrase.trim().chars().count() < 8 || passphrase.len() > 1024 {
+                        return Err("请设置至少 8 位的独立同步口令");
+                    }
                 }
                 Settings {
-                    credentials: c,
+                    credentials: binding,
+                    version: None,
                     baseline: None,
                 }
             }
-            None => self.nutstore_settings()?.ok_or("请先绑定坚果云")?,
+            None => self.nutstore_settings()?.ok_or("请先绑定云同步")?,
         };
         let client = Client::builder()
             .https_only(true)
@@ -128,6 +177,8 @@ impl Vault {
             .build()
             .map_err(|_| NETWORK)?;
         Ok(Session {
+            dropbox: None,
+            use_cache: !self.summaries.is_empty(),
             settings,
             client,
             root: ROOT.into(),
@@ -155,11 +206,26 @@ fn failure(status: u16) -> &'static str {
 
 impl Session {
     pub fn new_account(&self) -> Option<&str> {
-        self.first.then(|| self.settings.credentials.account.trim())
+        match &self.settings.credentials {
+            Binding::Nutstore(credentials) if self.first => Some(credentials.account.trim()),
+            _ => None,
+        }
+    }
+
+    async fn connect(&mut self) -> Result<()> {
+        if let Binding::Dropbox {
+            app_key, refresh, ..
+        } = &self.settings.credentials
+        {
+            self.dropbox = Some(dropbox::connect(app_key, refresh).await?);
+        }
+        Ok(())
     }
 
     fn request(&self, method: Method, path: &str) -> RequestBuilder {
-        let c = &self.settings.credentials;
+        let Binding::Nutstore(c) = &self.settings.credentials else {
+            unreachable!()
+        };
         self.client
             .request(method, format!("{}{path}", self.root))
             .basic_auth(c.account.trim(), Some(&c.app_password))
@@ -179,7 +245,11 @@ impl Session {
             .header("Depth", "0")
     }
 
-    pub async fn check_connection(&self) -> Result<()> {
+    pub async fn check_connection(&mut self) -> Result<()> {
+        self.connect().await?;
+        if let Some(dropbox) = &self.dropbox {
+            return dropbox.check().await;
+        }
         Self::send(self.propfind(""), &[207]).await?;
         Ok(())
     }
@@ -194,12 +264,44 @@ impl Session {
         Ok(())
     }
 
-    pub async fn fetch(&self) -> Result<Option<Remote>> {
+    pub async fn fetch(&mut self) -> Result<Option<Remote>> {
+        self.connect().await?;
+        let cached = self
+            .settings
+            .version
+            .as_deref()
+            .filter(|_| self.use_cache && self.settings.baseline.is_some());
+        if let Some(dropbox) = &self.dropbox {
+            return dropbox.fetch(cached).await;
+        }
+        let mut request = self.request(Method::GET, FILE);
+        if let Some(version) = cached {
+            request = request.header(header::IF_NONE_MATCH, version);
+        }
         if self.first {
             // A 404 on the backup alone does not establish that login succeeded.
             self.check_connection().await?;
         }
-        let mut response = Self::send(self.request(Method::GET, FILE), &[200, 404, 409]).await?;
+        let mut response = Self::send(request, &[200, 304, 404, 409]).await?;
+        if response.status() == 304 {
+            let version = self
+                .settings
+                .version
+                .as_deref()
+                .filter(|_| self.use_cache && self.settings.baseline.is_some())
+                .ok_or(CHANGED)?;
+            if response
+                .headers()
+                .get(header::ETAG)
+                .is_some_and(|tag| tag != version)
+            {
+                return Err(CHANGED);
+            }
+            return Ok(Some(Remote {
+                bytes: None,
+                etag: Some(version.to_owned()),
+            }));
+        }
         if response.status() == 409 {
             // Nutstore returns AncestorsNotFound when the parent is missing.
             // Re-read once: a concurrent creator may already have uploaded a backup.
@@ -211,7 +313,7 @@ impl Session {
         if response.status() == 404 {
             return Ok(None);
         }
-        let etag = response.headers().get(header::ETAG).cloned();
+        let etag = strong_etag(&response);
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|_| NETWORK)? {
             if bytes.len() + chunk.len() > crypto::LIMIT {
@@ -219,13 +321,22 @@ impl Session {
             }
             bytes.extend_from_slice(&chunk);
         }
-        Ok(Some(Remote { bytes, etag }))
+        Ok(Some(Remote {
+            bytes: Some(bytes),
+            etag,
+        }))
     }
 
-    fn remember(&mut self, vault: &Vault, baseline: Option<[u8; 32]>) -> Result<()> {
+    fn remember(
+        &mut self,
+        vault: &Vault,
+        baseline: Option<[u8; 32]>,
+        version: Option<String>,
+    ) -> Result<()> {
         self.settings.baseline = baseline;
+        self.settings.version = version;
         let raw =
-            Zeroizing::new(serde_json::to_vec(&self.settings).map_err(|_| "坚果云设置编码失败")?);
+            Zeroizing::new(serde_json::to_vec(&self.settings).map_err(|_| "云同步设置编码失败")?);
         replace(
             &vault.dir.join(SETTINGS),
             &crypto::seal_nutstore(&vault.key, &raw)?,
@@ -243,23 +354,48 @@ impl Session {
         let local = vault.profile_hash()?;
         let empty = vault.summaries.is_empty();
         let base = self.settings.baseline;
-        let password = &self.settings.credentials.passphrase;
+        let password = match &self.settings.credentials {
+            Binding::Nutstore(credentials) => &credentials.passphrase,
+            Binding::Dropbox { passphrase, .. } => passphrase,
+        };
         let previous = if let Some(remote) = remote {
-            let raw = crypto::import(password, &remote.bytes)
-                .map_err(|_| "同步口令错误或坚果云备份已损坏，未覆盖任何配置")?;
+            let Some(bytes) = remote.bytes else {
+                if choice.is_some()
+                    || empty
+                    || base.is_none()
+                    || remote.etag.is_none()
+                    || remote.etag != self.settings.version
+                {
+                    return Err(CHANGED);
+                }
+                if base == Some(local) {
+                    return Ok(Plan::Done(Outcome::Unchanged));
+                }
+                return Ok(Plan::Upload(Upload {
+                    bytes: vault.export(password)?,
+                    previous: remote.etag,
+                    local,
+                }));
+            };
+            let raw = crypto::import(password, &bytes)
+                .map_err(|_| "同步口令错误或云端备份已损坏，未覆盖任何配置")?;
             let profiles = decode(&raw)?;
             let normalized =
                 Zeroizing::new(serde_json::to_vec(&profiles).map_err(|_| "备份编码失败")?);
             let cloud: [u8; 32] = Sha256::digest(&*normalized).into();
             if local == cloud {
-                self.remember(vault, Some(local))?;
+                self.remember(
+                    vault,
+                    Some(local),
+                    (!empty).then_some(remote.etag).flatten(),
+                )?;
                 return Ok(Plan::Done(Outcome::Unchanged));
             }
             // Bind an explicit overwrite to both versions shown at confirmation.
             let token = hex::encode(
                 Sha256::new()
                     .chain_update(&vault.sealed)
-                    .chain_update(&remote.bytes)
+                    .chain_update(&bytes)
                     .finalize(),
             );
             let download = match choice {
@@ -271,7 +407,7 @@ impl Session {
                 None if !empty && base == Some(cloud) => false,
                 None => {
                     if self.first {
-                        self.remember(vault, None)?;
+                        self.remember(vault, None, None)?;
                     }
                     return Ok(Plan::Done(Outcome::Conflict {
                         token,
@@ -281,23 +417,22 @@ impl Session {
             };
             if download {
                 vault.save(profiles)?;
-                self.remember(vault, Some(cloud))?;
+                self.remember(
+                    vault,
+                    Some(cloud),
+                    (!vault.summaries.is_empty())
+                        .then_some(remote.etag)
+                        .flatten(),
+                )?;
                 return Ok(Plan::Done(Outcome::Downloaded));
             }
-            Some(
-                remote
-                    .etag
-                    .filter(|tag| {
-                        !tag.is_empty() && tag != "*" && !tag.as_bytes().starts_with(b"W/")
-                    })
-                    .ok_or("坚果云未提供有效的文件版本，已停止覆盖")?,
-            )
+            Some(remote.etag.ok_or("云端未提供有效的文件版本，已停止覆盖")?)
         } else {
             if choice.is_some() {
                 return Err(CHANGED);
             }
             if empty {
-                self.remember(vault, None)?;
+                self.remember(vault, None, None)?;
                 return Ok(Plan::Done(Outcome::Unchanged));
             }
             None
@@ -309,7 +444,10 @@ impl Session {
         }))
     }
 
-    pub async fn upload(&self, upload: Upload) -> Result<[u8; 32]> {
+    pub async fn upload(&self, upload: Upload) -> Result<([u8; 32], Option<String>)> {
+        if let Some(dropbox) = &self.dropbox {
+            return Ok((upload.local, dropbox.upload(upload).await?));
+        }
         let mut put = self
             .request(Method::PUT, FILE)
             .header(header::CONTENT_TYPE, "application/octet-stream");
@@ -318,17 +456,31 @@ impl Session {
         } else {
             put = put.header(header::IF_NONE_MATCH, "*");
         }
-        Self::send(put.body(upload.bytes), &[200, 201, 204]).await?;
-        Ok(upload.local)
+        let response = Self::send(put.body(upload.bytes), &[200, 201, 204]).await?;
+        Ok((upload.local, strong_etag(&response)))
     }
 
-    pub fn finish(&mut self, vault: &Vault, uploaded: [u8; 32]) -> Result<Outcome> {
-        self.remember(vault, Some(uploaded))?;
+    pub fn finish(
+        &mut self,
+        vault: &Vault,
+        (uploaded, version): ([u8; 32], Option<String>),
+    ) -> Result<Outcome> {
+        self.remember(vault, Some(uploaded), version)?;
         if vault.profile_hash()? != uploaded {
             return Err(CHANGED);
         }
         Ok(Outcome::Uploaded)
     }
+}
+
+fn strong_etag(response: &Response) -> Option<String> {
+    let tag = response.headers().get(header::ETAG)?.to_str().ok()?;
+    let inner = tag.strip_prefix('"')?.strip_suffix('"')?;
+    (!inner.is_empty()
+        && inner
+            .bytes()
+            .all(|byte| byte.is_ascii_graphic() && byte != b'"'))
+    .then(|| tag.to_owned())
 }
 
 #[cfg(test)]

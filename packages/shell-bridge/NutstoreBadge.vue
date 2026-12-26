@@ -4,9 +4,9 @@
     class="vault-cloud"
     :data-state="cloudState"
     type="button"
-    :aria-label="`坚果云${cloudLabel}，打开同步设置`"
-    :title="`坚果云${cloudLabel}，打开同步设置`"
-    @click.stop="$router.push('/settings/api?tab=nutstore')"
+    :aria-label="`${providerName}${cloudLabel}，打开同步设置`"
+    :title="`${providerName}${cloudLabel}，打开同步设置`"
+    @click.stop="$router.push('/settings/api?tab=cloud')"
   >
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"
       stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -15,12 +15,12 @@
       <path v-else-if="cloudState === 'checking' || cloudState === 'syncing'" d="M9 13h.1m2.9 0h.1m2.9 0h.1" />
       <path v-else d="M12 9v3m0 3v.1" />
     </svg>
-    <span>坚果云{{ cloudLabel }}</span>
+    <span>{{ providerName }} {{ cloudLabel }}</span>
   </button>
 </template>
 
 <script setup>
-import { bound, cloudLabel, cloudState } from 'vault-nutstore';
+import { bound, cloudLabel, cloudState, providerName } from 'vault-nutstore';
 </script>
 
 <style scoped>
