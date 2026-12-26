@@ -119,11 +119,11 @@ GitHub 只保留 `main`。本地可以使用开发分支，不向远端推送同
 
 推送到 `main` 或推送 `v*` 标签后，[Build secure clients](https://github.com/MavisTok/SubStore-Vault/actions/workflows/build-matrix.yml) 会从同一提交并行构建各端。也可以在该页面选择「Run workflow」指定分支手动编译。详见[工作流配置](./.github/workflows/build-matrix.yml)。
 
-打开一次运行，在 **Artifacts** 下载单端产物。全部任务通过后，可直接下载 `SubStore-Vault-all-<提交 SHA>`，包含 Windows x64 安装程序、Android ARM64 和通用 APK、Apple Silicon DMG、iPhone 未签名 IPA、ARM64 模拟器 ZIP 和 `SHA256SUMS.txt`。解压合集后，在该目录运行 `shasum -a 256 -c SHA256SUMS.txt` 校验文件。
+全部任务通过后，汇总任务会生成 `SubStore-Vault-all-<提交 SHA>`（包含 Windows x64 安装程序、Android ARM64 和通用 APK、Apple Silicon DMG、iPhone 未签名 IPA、ARM64 模拟器 ZIP 和 `SHA256SUMS.txt`）并自动清理单端中转产物。若某端构建失败，已完成平台的单端产物会在 **Artifacts** 中保留 1 天便于排查。解压合集后，在该目录运行 `shasum -a 256 -c SHA256SUMS.txt` 校验文件。
 
 只有推送到 `main` 才会自动发布。工作流按稳定版标签递增补丁号，以源码版本为下限，统一写入各端的构建副本。首个公开版本为 `v0.1.2`。需要升级主版本或次版本时，请同步调整 `Cargo.toml`、`Cargo.lock` 和 `apps/tauri-client/tauri.conf.json` 中的版本。
 
-五项构建和汇总校验通过后，工作流为当前 `main` 提交生成更新日志，上传六个安装包和校验清单到 Release 草稿，核对附件摘要后发布并标记为最新版本。构建失败、提交已被更新的 `main` 取代或已有版本标签时不会重复发布。手动运行和推送标签只生成 Artifacts。
+五项构建和汇总校验通过后，工作流为当前 `main` 提交生成更新日志，上传六个安装包和校验清单到 Release 草稿，核对附件摘要后发布并标记为最新版本，并在发布完成后自动清理本次运行的临时 **Artifacts**（发布失败时保留 1 天便于重试）。构建失败、提交已被更新的 `main` 取代或已有版本标签时不会重复发布。手动运行和推送标签只生成 `SubStore-Vault-all-<提交 SHA>` 并保留 3 天。
 
 云编译包用于测试。macOS 使用临时签名，未经公证。iPhone 真机包需自行签名，模拟器包保留 Xcode 签名。Windows 安装包未做代码签名。Android 两个 APK 共用本次运行的调试签名，不同运行的签名可能不同，无法覆盖安装时请先导出加密备份。
 

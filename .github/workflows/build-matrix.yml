@@ -108,12 +108,18 @@ jobs:
           name: substore-${{ matrix.platform }}
           path: dist/
           if-no-files-found: error
-          compression-level: 0
+          # Android APKs keep native .so libraries uncompressed; default deflate trims artifact storage.
+          compression-level: 6
+          retention-days: 1
 
   collect:
     name: Verify and collect all clients
-    needs: client
+    needs: [version, client]
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: write
     steps:
       - uses: actions/download-artifact@v8
         with:
@@ -136,7 +142,24 @@ jobs:
           name: SubStore-Vault-all-${{ github.sha }}
           path: dist/
           if-no-files-found: error
-          compression-level: 0
+          compression-level: 6
+          retention-days: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.version.outputs.publish == 'true' && 1 || 3 }}
+      - name: Delete intermediate platform artifacts
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ids=$(gh api --paginate "repos/$GH_REPO/actions/runs/$RUN_ID/artifacts?per_page=100" \
+            --jq '.artifacts[] | select(.expired == false and (.name | startswith("substore-"))) | .id')
+          while read -r id; do
+            [[ -n $id ]] || continue
+            gh api --method DELETE "repos/$GH_REPO/actions/artifacts/$id" \
+              || echo "::warning::Failed to delete intermediate artifact $id"
+          done <<< "$ids"
 
   release:
     name: Publish v${{ needs.version.outputs.version }}
@@ -146,6 +169,7 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
+      actions: write
     steps:
       - uses: actions/download-artifact@v8
         with:
@@ -218,3 +242,19 @@ jobs:
           url=$(gh api --method PATCH "$api/releases/$id" -F draft=false \
             -f make_latest=true --jq .html_url)
           echo "[$TAG]($url)" >> "$GITHUB_STEP_SUMMARY"
+      - name: Delete temporary run artifacts after publication
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ids=$(gh api --paginate "repos/$GH_REPO/actions/runs/$RUN_ID/artifacts?per_page=100" \
+            --jq '.artifacts[] | select(.expired == false) | .id')
+          while read -r id; do
+            [[ -n $id ]] || continue
+            gh api --method DELETE "repos/$GH_REPO/actions/artifacts/$id" \
+              || echo "::warning::Failed to delete run artifact $id"
+          done <<< "$ids"
